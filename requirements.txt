@@ -1,0 +1,8 @@
+streamlit==1.x.x
+fastapi==0.x.x
+langchain==0.x.x
+langchain-google-genai==x.x.x
+torch==x.x.x
+torchvision==x.x.x
+pandas==x.x.x
+numpy==x.x.x
