@@ -24,9 +24,20 @@ FORBIDDEN_SQL_PATTERN = re.compile(
 )
 
 
-def get_db_connection() -> sqlite3.Connection:
-    """Creates a connection to the SQLite database with row factory for dictionary-like access."""
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+def get_db_connection(read_only: bool = False) -> sqlite3.Connection:
+    """
+    Creates a connection to the SQLite database with row factory for dictionary-like access.
+
+    read_only=True opens the file in SQLite's read-only mode, which is a second line of
+    defence behind the SQL validator: even a query that slipped past the regex could not
+    modify data.
+    """
+    if read_only:
+        if not DB_PATH.exists():
+            init_db()  # build the DB from the CSV on first use
+        conn = sqlite3.connect(f"file:{DB_PATH.as_posix()}?mode=ro", uri=True, check_same_thread=False)
+    else:
+        conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -86,7 +97,7 @@ def init_db(force: bool = False) -> Dict[str, Any]:
 
 def get_schema_info() -> List[Dict[str, Any]]:
     """Returns detailed schema metadata for the cleaned_records table."""
-    conn = get_db_connection()
+    conn = get_db_connection(read_only=True)
     try:
         cursor = conn.cursor()
         cursor.execute(f'PRAGMA table_info("{TABLE_NAME}")')
@@ -174,7 +185,7 @@ def execute_safe_query(query: str, max_rows: int = 100) -> Dict[str, Any]:
             "truncated": False,
         }
 
-    conn = get_db_connection()
+    conn = get_db_connection(read_only=True)
     try:
         cursor = conn.cursor()
         cursor.execute(sanitized_or_error)
@@ -250,20 +261,26 @@ def detect_outliers(
     cols_sql = ", ".join([f'"{c}"' for c in selected_cols])
     query = f'SELECT rowid as record_id, {cols_sql} FROM "{TABLE_NAME}"'
 
-    conn = get_db_connection()
+    conn = get_db_connection(read_only=True)
     try:
         df = pd.read_sql_query(query, conn)
     finally:
         conn.close()
 
-    series = pd.to_numeric(df[metric_col], errors="coerce").dropna()
+    df[metric_col] = pd.to_numeric(df[metric_col], errors="coerce")
+    series = df[metric_col].dropna()
     if series.empty:
         return {
             "metric": metric_col,
-            "method": method,
+            "method": method.upper(),
             "total_records": 0,
             "outlier_count": 0,
-            "summary": {},
+            "outlier_percentage": 0.0,
+            "cutoff_threshold": 0.0,
+            "summary": {
+                "min": 0.0, "q25": 0.0, "median": 0.0, "mean": 0.0,
+                "q75": 0.0, "max": 0.0, "std": 0.0, "iqr": 0.0,
+            },
             "outliers": [],
         }
 
@@ -275,31 +292,37 @@ def detect_outliers(
     median_val = float(series.median())
 
     if method.lower() == "zscore":
+        cutoff = mean_val + (z_threshold * std_val)
         if std_val == 0 or np.isnan(std_val):
+            flagged_mask = pd.Series(False, index=df.index)
             outliers_df = df.iloc[0:0].copy()
-            cutoff = mean_val
+            outliers_df["anomaly_score"] = []
         else:
             z_scores = (df[metric_col] - mean_val) / std_val
             flagged_mask = z_scores > z_threshold
             outliers_df = df[flagged_mask].copy()
             outliers_df["anomaly_score"] = z_scores[flagged_mask].round(3)
-            cutoff = mean_val + (z_threshold * std_val)
     else:  # default IQR
         cutoff = q75 + (iqr_multiplier * iqr)
         flagged_mask = df[metric_col] > cutoff
         outliers_df = df[flagged_mask].copy()
         outliers_df["anomaly_score"] = (
-            ((df.loc[flagged_mask, metric_col] - q75) / (iqr if iqr > 0 else 1.0))
+            (outliers_df[metric_col] - q75) / (iqr if iqr > 0 else 1.0)
         ).round(3)
 
     outliers_sorted = outliers_df.sort_values(by=metric_col, ascending=False).head(top_n)
+    # NaN is not valid JSON; convert to None so FastAPI can serialise the response.
+    outlier_records = (
+        outliers_sorted.astype(object).where(outliers_sorted.notna(), None).to_dict(orient="records")
+    )
 
+    outlier_count = int(flagged_mask.sum())
     return {
         "metric": metric_col,
         "method": method.upper(),
-        "total_records": len(df),
-        "outlier_count": int(flagged_mask.sum()),
-        "outlier_percentage": round((flagged_mask.sum() / len(df)) * 100, 2),
+        "total_records": int(len(df)),
+        "outlier_count": outlier_count,
+        "outlier_percentage": round((outlier_count / len(df)) * 100, 2),
         "cutoff_threshold": round(cutoff, 2),
         "summary": {
             "min": round(float(series.min()), 2),
@@ -311,13 +334,13 @@ def detect_outliers(
             "std": round(std_val, 2),
             "iqr": round(iqr, 2),
         },
-        "outliers": outliers_sorted.to_dict(orient="records"),
+        "outliers": outlier_records,
     }
 
 
 def get_kpi_summary() -> Dict[str, Any]:
     """Computes high-level hospital operations KPIs for the executive dashboard."""
-    conn = get_db_connection()
+    conn = get_db_connection(read_only=True)
     try:
         cursor = conn.cursor()
         cursor.execute(
