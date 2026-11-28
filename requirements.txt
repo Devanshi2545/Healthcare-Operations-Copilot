@@ -1,37 +1,28 @@
-# Environment & Configuration
+# --- Backend (FastAPI) ---
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-multipart>=0.0.9      # required for the X-ray image upload endpoint
+pydantic>=2.5,<3
 
-python-dotenv>=1.0.0
+# --- Data ---
+pandas>=2.1
+numpy>=1.26
+python-dotenv>=1.0
 
+# --- AI copilot (LangChain + Gemini) ---
+langchain-core>=0.3
+langchain-google-genai>=2.1
 
+# --- X-ray classifier (CPU-only PyTorch build keeps the install small enough for Render) ---
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.3
+torchvision>=0.18
+pillow>=10.0
 
-# AI & LangChain Integration
+# --- Frontend (Streamlit) ---
+# Pinned: newer releases deprecate/remove `use_container_width`, which the pages use.
+streamlit==1.46.1
+requests>=2.31
 
-langchain-core>=0.3.0
-
-langchain-google-genai>=2.0.0
-
-
-
-# Data Processing & Analytics
-
-pandas>=2.0.0
-
-numpy>=1.24.0
-
-
-
-# Backend API Server
-
-fastapi>=0.110.0
-
-uvicorn>=0.27.0
-
-pydantic>=2.5.0
-
-
-
-# Frontend Dashboard & HTTP Client
-
-streamlit>=1.38.0
-
-requests>=2.31.0
+# Only needed to RE-TRAIN the model (python xray_model.py train ...), not to run the app:
+#   scikit-learn
