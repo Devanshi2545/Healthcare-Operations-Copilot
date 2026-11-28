@@ -1,8 +1,37 @@
-streamlit==1.x.x
-fastapi==0.x.x
-langchain==0.x.x
-langchain-google-genai==x.x.x
-torch==x.x.x
-torchvision==x.x.x
-pandas==x.x.x
-numpy==x.x.x
+# Environment & Configuration
+
+python-dotenv>=1.0.0
+
+
+
+# AI & LangChain Integration
+
+langchain-core>=0.3.0
+
+langchain-google-genai>=2.0.0
+
+
+
+# Data Processing & Analytics
+
+pandas>=2.0.0
+
+numpy>=1.24.0
+
+
+
+# Backend API Server
+
+fastapi>=0.110.0
+
+uvicorn>=0.27.0
+
+pydantic>=2.5.0
+
+
+
+# Frontend Dashboard & HTTP Client
+
+streamlit>=1.38.0
+
+requests>=2.31.0
