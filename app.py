@@ -4,12 +4,9 @@ Architected with modern clinical aesthetics, executive KPI cards,
 natural language Text-to-SQL chat, and interactive anomaly exploration.
 """
 
-import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-import requests
 import pandas as pd
 import streamlit as st
 
@@ -28,8 +25,10 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-import database
-import agent
+import services
+
+# All data access goes through the backend bridge (FastAPI REST, with in-process fallback).
+backend = services.get_backend()
 
 # ==========================================
 # Custom CSS for Executive UI/UX Styling
@@ -133,58 +132,6 @@ st.markdown(
 )
 
 # ==========================================
-# Sidebar Controls & Engine Mode
-# ==========================================
-with st.sidebar:
-    st.image(
-        "https://images.unsplash.com/photo-1516549655169-df83a0774514?auto=format&fit=crop&w=400&q=80",
-        use_container_width=True,
-    )
-    st.markdown("### ⚙️ System Configuration")
-
-    # API Connection Mode
-    api_mode = st.radio(
-        "Execution Engine",
-        ["FastAPI Server (REST)", "Direct In-Memory Engine"],
-        help="Connect over FastAPI (http://127.0.0.1:8000) or run directly in Python memory.",
-    )
-
-    fastapi_url = "http://127.0.0.1:8000"
-    is_api_healthy = False
-
-    if api_mode == "FastAPI Server (REST)":
-        fastapi_url = st.text_input("FastAPI Base URL", value="http://127.0.0.1:8000")
-        try:
-            resp = requests.get(f"{fastapi_url}/health", timeout=1.5)
-            if resp.status_code == 200 and resp.json().get("status") == "healthy":
-                is_api_healthy = True
-                st.success("🟢 FastAPI Backend Online")
-            else:
-                st.warning("🟡 FastAPI Degraded / Not Ready")
-        except Exception:
-            st.error("🔴 FastAPI Offline (Switch to Direct Mode or run `python main.py`)")
-
-    # API key is configured server-side via GOOGLE_API_KEY env variable and is
-    # intentionally not exposed in the UI. Pass None so the backend uses the env key.
-    api_key_input = None
-
-    selected_model = st.selectbox(
-        "LLM Model",
-        ["gemini-3.1-flash-lite", "gemini-3.8-flash"],
-        index=0,
-        help="gemini-3.1-flash-lite is the fastest and most responsive model."
-    )
-
-    st.markdown("---")
-    st.markdown("### 🗄️ Database Status")
-    try:
-        health = database.execute_safe_query("SELECT count(*) as count FROM cleaned_records")
-        total_rows = health["rows"][0]["count"] if health["success"] else 0
-        st.metric("Total Records in SQLite", f"{total_rows:,}")
-    except Exception as e:
-        st.error(f"DB Error: {e}")
-
-# ==========================================
 # Top Hero Header
 # ==========================================
 st.markdown(
@@ -278,34 +225,10 @@ with tab_chat:
         with st.chat_message("assistant"):
             with st.spinner("Analyzing operational database..."):
                 t_start = time.time()
-                result = None
-
-                # Execute via FastAPI or Direct Engine
-                if api_mode == "FastAPI Server (REST)" and is_api_healthy:
-                    try:
-                        resp = requests.post(
-                            f"{fastapi_url}/query",
-                            json={
-                                "question": query_to_run,
-                                "api_key": api_key_input or None,
-                                "model": selected_model,
-                            },
-                            timeout=45,
-                        )
-                        if resp.status_code == 200:
-                            result = resp.json()
-                        else:
-                            st.error(f"API Error ({resp.status_code}): {resp.text}")
-                    except Exception as err:
-                        st.warning(f"FastAPI request failed ({err}), falling back to direct engine.")
-
-                # Fallback to direct engine
-                if not result:
-                    result = agent.execute_agent_query(
-                        question=query_to_run,
-                        api_key=api_key_input or None,
-                        model_name=selected_model,
-                    )
+                result = backend.ask(
+                    query_to_run,
+                    model=st.session_state.get("model_name", services.DEFAULT_MODEL),
+                )
 
                 t_elapsed = round(time.time() - t_start, 3)
 
@@ -353,7 +276,7 @@ with tab_analytics:
     st.markdown("#### 📊 Hospital Operations & Financial Overview")
     
     with st.spinner("Aggregating clinical KPIs..."):
-        kpi_data = database.get_kpi_summary()
+        kpi_data = backend.kpis()
         metrics = kpi_data["metrics"]
 
     # 4 Executive KPI Cards
@@ -417,7 +340,7 @@ with tab_analytics:
         st.bar_chart(cond_df.set_index("Condition"), color="#0284C7")
 
     with chart_col2:
-        st.markdown("##### 🏥 Admissions by Department Type")
+        st.markdown("##### 🏥 Admissions by Admission Type")
         adm_df = pd.DataFrame(
             list(kpi_data["admissions"].items()),
             columns=["Admission Type", "Count"],
@@ -436,7 +359,7 @@ with tab_analytics:
 
     with chart_col4:
         st.markdown("##### 📈 Patient Age Distribution Summary")
-        age_summary = database.execute_safe_query(
+        age_summary = backend.run_sql(
             """
             SELECT 
                 CASE 
@@ -452,7 +375,7 @@ with tab_analytics:
             ORDER BY count DESC
             """
         )
-        if age_summary["success"]:
+        if age_summary.get("success") and age_summary.get("rows"):
             st.bar_chart(
                 pd.DataFrame(age_summary["rows"]).set_index("age_bracket"),
                 color="#6366F1",
@@ -495,20 +418,28 @@ with tab_anomalies:
     method_key = "iqr" if "IQR" in method_selection else "zscore"
 
     with st.spinner("Computing statistical anomaly fences..."):
-        outlier_res = database.detect_outliers(
-            metric_col=metric_selection,
-            method=method_key,
-            iqr_multiplier=multiplier,
-            z_threshold=z_thresh,
-            top_n=top_n,
-        )
+        try:
+            outlier_res = backend.outliers(
+                metric=metric_selection,
+                method=method_key,
+                multiplier=multiplier,
+                z_threshold=z_thresh,
+                top_n=top_n,
+            )
+        except services.BackendError as err:
+            st.error(f"Could not compute outliers: {err}")
+            outlier_res = {"outlier_count": 0, "summary": {}, "outliers": []}
+
+    # Only money columns get a "$" prefix (Age / Length of Stay are not currency)
+    is_money = metric_selection in ("Billing Amount", "Cost per Day")
+    fmt = (lambda v: f"${v:,.2f}") if is_money else (lambda v: f"{v:,.2f}")
 
     # Anomaly Summary Metrics
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Flagged Outliers", f"{outlier_res['outlier_count']:,}")
-    m2.metric("Anomaly Rate", f"{outlier_res['outlier_percentage']}%")
-    m3.metric("Cutoff Threshold", f"${outlier_res['cutoff_threshold']:,.2f}")
-    m4.metric("Dataset Median", f"${outlier_res['summary']['median']:,.2f}")
+    m2.metric("Anomaly Rate", f"{outlier_res.get('outlier_percentage', 0)}%")
+    m3.metric("Cutoff Threshold", fmt(outlier_res.get("cutoff_threshold", 0)))
+    m4.metric("Dataset Median", fmt(outlier_res["summary"].get("median", 0)))
 
     # Statistical distribution cards
     st.markdown("##### 📐 Five-Number Distribution Summary")
@@ -517,7 +448,7 @@ with tab_anomalies:
         f"""
         | Metric Min | Q1 (25th) | Median | Q3 (75th) | Max Value | Std Dev | IQR |
         | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-        | **${s.get('min', 0):,.2f}** | **${s.get('q25', 0):,.2f}** | **${s.get('median', 0):,.2f}** | **${s.get('q75', 0):,.2f}** | **${s.get('max', 0):,.2f}** | **${s.get('std', 0):,.2f}** | **${s.get('iqr', 0):,.2f}** |
+        | **{fmt(s.get('min', 0))}** | **{fmt(s.get('q25', 0))}** | **{fmt(s.get('median', 0))}** | **{fmt(s.get('q75', 0))}** | **{fmt(s.get('max', 0))}** | **{fmt(s.get('std', 0))}** | **{fmt(s.get('iqr', 0))}** |
         """
     )
 
@@ -547,18 +478,21 @@ with tab_sql:
 
     with sql_col1:
         st.markdown("##### 📋 Table Columns")
-        schema_cols = database.get_schema_info()
+        schema_cols = backend.schema()
         search_term = st.text_input("Filter Columns", placeholder="e.g. Admission, Billing...")
         
         filtered_cols = [
             c for c in schema_cols if search_term.lower() in c["name"].lower()
         ] if search_term else schema_cols
 
-        st.dataframe(
-            pd.DataFrame(filtered_cols)[["name", "type"]],
-            height=360,
-            use_container_width=True,
-        )
+        if filtered_cols:
+            st.dataframe(
+                pd.DataFrame(filtered_cols)[["name", "type"]],
+                height=360,
+                use_container_width=True,
+            )
+        else:
+            st.info("No columns match that filter.")
 
     with sql_col2:
         st.markdown("##### 💻 SQL Query Editor")
@@ -580,7 +514,7 @@ with tab_sql:
 
         if exec_btn:
             t0 = time.time()
-            res = database.execute_safe_query(sql_input, max_rows=150)
+            res = backend.run_sql(sql_input, max_rows=150)
             t_exec = round(time.time() - t0, 3)
 
             if res["success"]:
@@ -595,4 +529,4 @@ with tab_sql:
                         mime="text/csv",
                     )
             else:
-                st.error(res["error"])
+                st.error(res.get("error", "Query failed."))
