@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=BASE_DIR / ".env")
 
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from database import (
@@ -25,6 +26,13 @@ from database import (
     sanitize_and_validate_sql,
     detect_outliers as db_detect_outliers,
 )
+
+
+# Model IDs are configurable via the GEMINI_MODEL env var. "gemini-3.1-flash-lite" is the
+# fast/cheap default; "gemini-3.5-flash" is the stronger option.
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+FALLBACK_MODEL = "gemini-3.1-flash-lite"
+AVAILABLE_MODELS = ["gemini-3.1-flash-lite", "gemini-3.5-flash"]
 
 
 @tool
@@ -96,14 +104,22 @@ def run_heuristic_fallback(question: str) -> Optional[Dict[str, Any]]:
             'SELECT "Room Number", AVG("Length of Stay") as avg_stay, COUNT(*) as admissions '
             f'FROM "{TABLE_NAME}" GROUP BY "Room Number" ORDER BY avg_stay DESC LIMIT 5'
         )
-    elif "count" in q_lower or "total patients" in q_lower:
-        sql = f'SELECT COUNT(*) as total_patients FROM "{TABLE_NAME}"'
-    elif "cost per day" in q_lower and "admission" in q_lower:
+    elif "daily cost" in q_lower or ("cost per day" in q_lower and "admission" in q_lower):
         sql = (
-            'SELECT "Admission Type_Emergency" as is_emergency, '
-            'AVG("Cost per Day") as avg_daily_cost '
-            f'FROM "{TABLE_NAME}" GROUP BY is_emergency'
+            'SELECT CASE WHEN "Admission Type_Emergency" = 1 THEN \'Emergency\' '
+            'WHEN "Admission Type_Elective" = 1 THEN \'Elective\' ELSE \'Urgent\' END AS admission_type, '
+            'ROUND(AVG("Cost per Day"), 2) AS avg_daily_cost, COUNT(*) AS patients '
+            f'FROM "{TABLE_NAME}" GROUP BY admission_type'
         )
+    elif "age group" in q_lower and ("revenue" in q_lower or "count" in q_lower or "patients" in q_lower):
+        sql = (
+            "SELECT CASE WHEN Age < 18 THEN '0-17' WHEN Age <= 35 THEN '18-35' WHEN Age <= 55 THEN '36-55' "
+            "WHEN Age <= 70 THEN '56-70' ELSE '71+' END AS age_bracket, "
+            'ROUND(SUM("Billing Amount"), 2) AS total_revenue, COUNT(*) AS patient_count '
+            f'FROM "{TABLE_NAME}" GROUP BY age_bracket ORDER BY MIN(Age)'
+        )
+    elif "how many" in q_lower or "total patients" in q_lower or "patient count" in q_lower:
+        sql = f'SELECT COUNT(*) as total_patients FROM "{TABLE_NAME}"'
 
     if sql:
         result = execute_safe_query(sql)
@@ -154,7 +170,7 @@ def extract_text_content(content: Any) -> str:
 def execute_agent_query(
     question: str,
     api_key: Optional[str] = None,
-    model_name: str = "gemini-3.1-flash-lite",
+    model_name: Optional[str] = None,
     max_steps: int = 5,
 ) -> Dict[str, Any]:
     """
@@ -163,6 +179,7 @@ def execute_agent_query(
     and full step transparency.
     """
     start_time = time.time()
+    model_name = model_name or DEFAULT_MODEL
     effective_key = api_key or os.environ.get("GOOGLE_API_KEY")
 
     if not effective_key:
@@ -174,8 +191,9 @@ def execute_agent_query(
         return {
             "question": question,
             "answer": (
-                "⚠️ GOOGLE_API_KEY is not configured. Please supply an API key in the UI sidebar "
-                "or create a .env file with GOOGLE_API_KEY=your_key."
+                "⚠️ GOOGLE_API_KEY is not configured on the server, and this question is not covered by "
+                "the offline rule engine. Set GOOGLE_API_KEY in your .env file (local) or in the "
+                "hosting dashboard's environment variables (Render)."
             ),
             "sql_queries": [],
             "data": [],
@@ -192,7 +210,7 @@ def execute_agent_query(
         schema_text = get_schema_text()
 
         # Prioritize responsive models (gemini-3.1-flash-lite is fastest and highly available)
-        used_model = model_name or "gemini-3.1-flash-lite"
+        used_model = model_name
         llm = ChatGoogleGenerativeAI(
             model=used_model,
             google_api_key=effective_key,
@@ -219,8 +237,8 @@ def execute_agent_query(
         )
 
         messages: List[Any] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": question},
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=question),
         ]
 
         steps: List[Dict[str, Any]] = []
@@ -233,9 +251,9 @@ def execute_agent_query(
                 ai_msg = llm_with_tools.invoke(messages)
             except Exception as invoke_err:
                 err_str = str(invoke_err)
-                # If high-demand spike 503 on gemini-3.8-flash, auto-switch to gemini-3.1-flash-lite
-                if ("503" in err_str or "UNAVAILABLE" in err_str or "high demand" in err_str) and used_model != "gemini-3.1-flash-lite":
-                    used_model = "gemini-3.1-flash-lite"
+                # If the model is overloaded (503), auto-switch to the lite model
+                if ("503" in err_str or "UNAVAILABLE" in err_str or "high demand" in err_str) and used_model != FALLBACK_MODEL:
+                    used_model = FALLBACK_MODEL
                     fallback_llm = ChatGoogleGenerativeAI(
                         model=used_model,
                         google_api_key=effective_key,
@@ -269,6 +287,7 @@ def execute_agent_query(
 
             # Execute tool calls
             for call in ai_msg.tool_calls:
+                query_str = ""  # reset per call (previously leaked from earlier iterations)
                 tool_fn = tool_map.get(call["name"])
                 if tool_fn is None:
                     tool_output = json.dumps({"error": f"Unknown tool: {call['name']}"})
@@ -305,18 +324,12 @@ def execute_agent_query(
                 step_record = {
                     "step": step_idx,
                     "tool": call["name"],
-                    "query": query_str if "query_str" in locals() else "",
+                    "query": query_str,
                     "raw_output": tool_output,
                 }
                 steps.append(step_record)
 
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": tool_output,
-                    }
-                )
+                messages.append(ToolMessage(content=tool_output, tool_call_id=call["id"]))
 
         elapsed = round(time.time() - start_time, 3)
         return {
