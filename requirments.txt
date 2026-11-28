@@ -1,0 +1,27 @@
+# Healthcare Operations Copilot
+
+# Frontend
+streamlit
+
+# Backend
+fastapi
+uvicorn[standard]
+python-multipart
+
+# AI and LLM
+langchain
+langchain-google-genai
+python-dotenv
+
+# Data processing
+pandas
+numpy
+Pillow
+
+# Deep Learning
+torch
+torchvision
+grad-cam
+
+# Visualization
+plotly
