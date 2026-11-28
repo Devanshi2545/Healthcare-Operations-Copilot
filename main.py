@@ -4,15 +4,18 @@ Provides enterprise REST API endpoints for agentic Text-to-SQL,
 safe SQL execution, and clinical anomaly detection.
 """
 
+import io
 import os
 import sys
 import argparse
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 import uvicorn
-from fastapi import FastAPI, HTTPException, Header, status
+from fastapi import FastAPI, File, HTTPException, Header, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 
 from database import (
     init_db,
@@ -24,10 +27,24 @@ from database import (
     DB_PATH,
     TABLE_NAME,
 )
-from agent import execute_agent_query
+from agent import DEFAULT_MODEL, execute_agent_query
+
+XRAY_MODEL_FILE = Path(os.environ.get("XRAY_MODEL_PATH", Path(__file__).resolve().parent / "xray_model.pt"))
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Ensure the database is prepared when the server starts."""
+    try:
+        init_db(force=False)
+    except Exception as exc:
+        print(f"[Warning on startup] Database check failed: {exc}")
+    yield
+
 
 # Initialize FastAPI application
 app = FastAPI(
+    lifespan=lifespan,
     title="Healthcare Operations Copilot API",
     description="Enterprise REST API for AI-driven clinical & financial analytics, safety-gated SQL querying, and anomaly detection.",
     version="2.0.0",
@@ -52,7 +69,7 @@ app.add_middleware(
 class NaturalLanguageQueryRequest(BaseModel):
     question: str = Field(
         ...,
-        example="What is the average Billing Amount for patients with diabetes?",
+        examples=["What is the average Billing Amount for patients with diabetes?"],
         description="Natural language question regarding the healthcare database."
     )
     api_key: Optional[str] = Field(
@@ -60,15 +77,15 @@ class NaturalLanguageQueryRequest(BaseModel):
         description="Optional Google Gemini API key. Overrides server environment if provided."
     )
     model: Optional[str] = Field(
-        "gemini-3.1-flash-lite",
-        description="Google Gemini model identifier (e.g. gemini-3.1-flash-lite, gemini-3.8-flash)."
+        DEFAULT_MODEL,
+        description="Google Gemini model identifier (e.g. gemini-3.1-flash-lite, gemini-3.5-flash)."
     )
 
 
 class DirectSQLRequest(BaseModel):
     sql: str = Field(
         ...,
-        example="SELECT \"Room Number\", AVG(\"Length of Stay\") FROM cleaned_records GROUP BY \"Room Number\" LIMIT 5;",
+        examples=['SELECT "Room Number", AVG("Length of Stay") FROM cleaned_records GROUP BY "Room Number" LIMIT 5;'],
         description="Read-only SELECT SQL statement."
     )
     max_rows: Optional[int] = Field(
@@ -111,15 +128,6 @@ class OutlierDetectionRequest(BaseModel):
 # REST API Endpoints
 # ==========================================
 
-@app.on_event("startup")
-def on_startup():
-    """Ensure database is prepared when the server starts."""
-    try:
-        init_db(force=False)
-    except Exception as exc:
-        print(f"[Warning on startup] Database check failed: {exc}")
-
-
 @app.get("/", tags=["Health"])
 def root_status():
     """Root health and service discovery."""
@@ -146,6 +154,7 @@ def health_check():
         "database_size_bytes": DB_PATH.stat().st_size if DB_PATH.exists() else 0,
         "table_name": TABLE_NAME,
         "row_count": row_count,
+        "xray_model_available": XRAY_MODEL_FILE.exists(),
     }
 
 
@@ -184,7 +193,7 @@ def query_agent(
     result = execute_agent_query(
         question=payload.question,
         api_key=api_key,
-        model_name=payload.model or "gemini-3.1-flash-lite",
+        model_name=payload.model or DEFAULT_MODEL,
     )
     return result
 
@@ -220,6 +229,53 @@ def detect_metric_outliers(payload: OutlierDetectionRequest):
         raise HTTPException(status_code=500, detail=f"Outlier computation failed: {str(exc)}")
 
 
+@app.get("/xray/info", tags=["X-Ray Classifier"])
+def xray_info():
+    """Reports whether the X-ray model weights are present on the server."""
+    return {
+        "model_file": XRAY_MODEL_FILE.name,
+        "available": XRAY_MODEL_FILE.exists(),
+        "architecture": "DenseNet121 (transfer learning) + Grad-CAM",
+    }
+
+
+@app.post("/xray/predict", tags=["X-Ray Classifier"])
+async def xray_predict(file: UploadFile = File(...)):
+    """
+    Classifies an uploaded chest X-ray (NORMAL vs PNEUMONIA) and returns class probabilities
+    plus a Grad-CAM overlay as a base64-encoded PNG.
+    Research/education prototype - not a medical device.
+    """
+    if file.content_type and not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=415, detail="Please upload an image file (PNG or JPEG).")
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image too large (max 10 MB).")
+
+    try:
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(data))
+        img.load()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not read the file as an image.")
+
+    try:
+        # Imported lazily so the rest of the API still works if PyTorch is not installed.
+        from xray_model import predict_payload
+
+        return await run_in_threadpool(predict_payload, img, str(XRAY_MODEL_FILE))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail=f"X-ray engine unavailable (missing dependency): {exc}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}")
+
+
 @app.post("/admin/init-db", tags=["Administration"])
 def reinitialize_database(force: bool = False):
     """Forces re-ingestion of the healthcare CSV dataset into SQLite."""
@@ -236,8 +292,8 @@ def reinitialize_database(force: bool = False):
 
 def run_cli():
     parser = argparse.ArgumentParser(description="Healthcare Operations Copilot CLI & Server")
-    parser.add_argument("--host", default="127.0.0.1", help="FastAPI host binding (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8000, help="FastAPI port (default: 8000)")
+    parser.add_argument("--host", default=os.environ.get("API_HOST", "127.0.0.1"), help="FastAPI host binding (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("API_PORT", 8000)), help="FastAPI port (default: 8000)")
     parser.add_argument("--reload", action="store_true", help="Enable live code reloading")
     parser.add_argument("--init-db", action="store_true", help="Initialize the database and exit")
 
